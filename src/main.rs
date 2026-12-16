@@ -151,10 +151,10 @@ struct Screen;
 
 impl Screen {
     fn new() -> Screen {
-        // alternate screen, hide cursor, mouse presses (with SGR coordinates for wide terminals)
+        // Push the standard arrow on the alternate screen (OSC 22).
         write_all(
             libc::STDOUT_FILENO,
-            b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J",
+            b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b]22;>default\x1b\\\x1b[2J",
         );
         Screen
     }
@@ -164,7 +164,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         write_all(
             libc::STDOUT_FILENO,
-            b"\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l",
+            b"\x1b]22;<\x1b\\\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l",
         );
     }
 }
