@@ -1,0 +1,188 @@
+name: Release splsh
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            image: rust:1-alpine3.22
+            platform: linux/amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: rust:1-alpine3.22
+            platform: linux/arm64
+          - runner: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
+            image: rust:1-slim-bookworm
+            platform: linux/arm/v7
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          test -n "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and test
+        if: matrix.image == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable
+          rustup target add --toolchain stable "$TARGET"
+          cargo +stable test --locked --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+          mkdir -p dist
+          install -m755 "target/$TARGET/release/splsh" dist/splsh
+          sh .github/scripts/smoke-test.sh dist/splsh
+      - uses: docker/setup-qemu-action@v3
+        if: startsWith(matrix.target, 'armv7')
+        with:
+          platforms: arm
+      - name: Build and test in target Linux environment
+        if: matrix.image != ''
+        shell: bash
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm --platform "$BUILD_PLATFORM" \
+            --env TARGET --env VERSION \
+            --volume "$PWD:/source:ro" --volume "$PWD/dist:/output" \
+            --workdir /source "$BUILD_IMAGE" sh .github/scripts/build-linux.sh
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="splsh-v$VERSION-$TARGET"
+          mkdir -p "dist/$root"
+          install -m755 dist/splsh "dist/$root/splsh"
+          cp README.md "dist/$root/"
+          if [[ -f LICENSE ]]; then cp LICENSE "dist/$root/"; fi
+          tar -czf "dist/$root.tar.gz" -C dist "$root"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and check the Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/homebrew/render-formula.sh "$GITHUB_REF_NAME" dist > dist/splsh.rb
+          ruby -c dist/splsh.rb
+          (cd dist && shasum -a 256 ./*.tar.gz splsh.rb > SHA256SUMS)
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [[ $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft) == true ]]; then
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+              gh release edit "$GITHUB_REF_NAME" --draft=false
+            else
+              existing=$(mktemp -d)
+              gh release download "$GITHUB_REF_NAME" --dir "$existing"
+              (cd "$existing" && shasum -a 256 --check SHA256SUMS)
+              cp "$existing/splsh.rb" dist/splsh.rb
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --draft --title "splsh ${GITHUB_REF_NAME#v}"
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist/splsh.rb
+          if-no-files-found: error
+
+  update-tap:
+    needs: publish
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+      - name: Update the Homebrew tap
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is unset. The release contains the generated splsh.rb for the tap."
+            exit 0
+          fi
+          gh auth setup-git
+          gh repo clone londonpixelexchange/homebrew-tap tap
+          if cmp -s splsh.rb tap/Formula/splsh.rb; then exit 0; fi
+          current=$(git -C tap log -1 --format=%s -- Formula/splsh.rb)
+          if [[ "$current" =~ ^chore\(splsh\):\ bump\ to\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            installed=${BASH_REMATCH[1]}
+            candidate=${GITHUB_REF_NAME#v}
+            if [[ "$installed" != "$candidate" && $(printf '%s\n' "$installed" "$candidate" | sort -V | tail -n1) == "$installed" ]]; then
+              echo "::warning::The tap already contains a newer splsh release."
+              exit 0
+            fi
+          fi
+          cp splsh.rb tap/Formula/splsh.rb
+          git -C tap add Formula/splsh.rb
+          git -C tap -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore(splsh): bump to ${GITHUB_REF_NAME#v}"
+          git -C tap push

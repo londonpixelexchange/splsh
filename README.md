@@ -1,0 +1,81 @@
+# splsh
+
+**S**urface **P**hysics **L**ab in your **SH**ell.
+
+Click the water: a ripple tank in the terminal. Clicking the mouse in the terminal drops a raindrop where you clicked. Automatic raindrops optional.
+
+This was built as a way to demonstrate the 24-bit Truecolor capability of [Moth](https://getmoth.dev).  It was written in Python for no good reason (it was called "PyPond") and then ported to Rust, because that seemed fairly sensible.
+
+## Install
+
+With Homebrew, on macOS or Linux:
+
+```sh
+brew install londonpixelexchange/tap/splsh
+```
+
+Or download a ready-made binary from the
+[releases](https://github.com/londonpixelexchange/splsh/releases) and put
+`splsh` somewhere on your PATH. There are builds for macOS (Apple silicon
+and Intel) and Linux (x86_64, ARM64 and 32-bit ARM; the `musl` builds are
+fully static and run on any Linux).
+
+To build it yourself from source, with Rust installed:
+
+```sh
+cargo install --path .
+```
+
+## Usage
+
+```sh
+splsh                          # click to drop, 24-bit colour, half-block cells
+splsh --rain drizzle           # none, drip, drizzle, steady or storm
+splsh --edges absorb           # reflect (default), absorb or wrap
+splsh --palette lava           # ocean, lagoon, ink, lava, dusk or moss
+splsh --hue 120                # turn the palette round the colour wheel
+splsh --brightness 70          # percent, 20 to 200
+splsh --full                   # whole characters, two columns a cell
+splsh --full --mini            # whole characters, one column a cell
+splsh --steps 3                # wave steps per frame (default 2, or 1 with --full)
+splsh --256                    # for terminals without 24-bit colour
+splsh --nocolour               # ASCII (always whole characters)
+splsh --fps 30 --damping 0.98
+splsh --pool                   # a pool of light up to the left, darker corners
+splsh --pool 0.5               # the same, half as strong (0 to 2)
+splsh --vignette               # corners fade to the terminal's background (0 to 10, 1 if left out)
+splsh --vignette 6             # a strong vignette: only the middle stays clear
+splsh --background "#202830"   # fade to this colour instead of asking the terminal
+splsh --pool --vignette 0      # the pool of light without the dark corners
+splsh --no-status              # no status text at the bottom
+```
+
+Keys in runtime:
+
+| Key     | Does                                                      |
+|---------|-----------------------------------------------------------|
+| `+` `-` | turn the colours round the colour wheel (15 degrees a press) |
+| `[` `]` | darker / brighter (10% a press)                           |
+| `(` `)` | less / more vignette                                      |
+| `p`     | next palette                                              |
+| `r`     | next kind of rain                                         |
+| `e`     | next kind of edge                                         |
+| `q`     | quit (Ctrl-C works too)                                   |
+
+Edges: reflect holds the water outside the window flat, so waves bounce back upside down; absorb damps the water more and more towards the border, so waves fade out as if the pond went on; wrap sends a wave that leaves one side back in on the opposite side.
+
+The vignette fades the water towards the terminal's own background colour, which splsh asks the terminal for when it starts. Most terminals answer. If yours doesn't, it fades to black (or use `--background`).
+
+## The wave rule
+
+```
+new = damping * ((L + R + U + D) / 2 - old)
+```
+
+## Needs
+
+A terminal that reports the mouse (Moth, xterm, iTerm2, kitty, GNOME Terminal, etc, tmux with `set -g mouse on`, ...) on macOS, Linux or another Unix.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
