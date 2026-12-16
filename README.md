@@ -44,6 +44,7 @@ splsh --256                    # for terminals without 24-bit colour
 splsh --nocolour               # ASCII (always whole characters)
 splsh --fps 30 --damping 0.98
 splsh --no-sync                # omit synchronised output markers
+splsh --benchmark --fps 60 --duration 30
 splsh --pool                   # a pool of light up to the left, darker corners
 splsh --pool 0.5               # the same, half as strong (0 to 2)
 splsh --vignette               # corners fade to the terminal's background (0 to 10, 1 if left out)
@@ -81,6 +82,22 @@ The default is `--steps 4` in every display mode. That gives 120 wave steps
 per second. Use `--steps 2` for 60 Hz or `--steps 1` for 30 Hz.
 `--fps` sets the rendering limit independently. Late frames are skipped.
 After a long stall, catch-up is limited to 250 ms or 1024 steps per batch.
+
+### Measuring throughput
+
+Run the benchmark at a fixed window size to compare settings.
+
+```sh
+splsh --palette lagoon --pool --vignette 2 --no-status --benchmark --fps 30 --duration 15
+```
+
+Benchmark mode adds a repeatable drop every half second, starting in the
+centre. After the run, splsh reports simulation, encoding and write times,
+bytes per written frame, skipped render deadlines and percentiles of the
+intervals between completed writes. Generated frames include unchanged
+frames that needed no output. A completed write means the terminal stream
+accepted the data. Measuring displayed frames requires observing the
+terminal itself.
 
 ## The wave rule
 

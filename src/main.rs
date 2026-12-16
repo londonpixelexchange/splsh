@@ -4,6 +4,7 @@
 //! clicked; the rings spread, run into each other and die away until the
 //! water is flat again. Optional rain.
 
+mod benchmark;
 mod colour;
 mod input;
 #[cfg(test)]
@@ -80,6 +81,12 @@ struct Args {
     /// omit synchronised output markers on terminals where they slow down drawing
     #[arg(long)]
     no_sync: bool,
+    /// measure throughput with reproducible drops and print statistics on exit
+    #[arg(long)]
+    benchmark: bool,
+    /// benchmark duration in seconds
+    #[arg(long, default_value_t = 30.0, requires = "benchmark")]
+    duration: f64,
     #[arg(long, default_value_t = 0.98, allow_negative_numbers = true)]
     damping: f64,
     /// a pool of light up to the left and darker corners (strength 0 to 2, 1 if left out)
@@ -192,6 +199,9 @@ fn main() {
     } else {
         Mode::TrueColour
     };
+    if !(a.duration > 0.0 && a.duration.is_finite()) {
+        fail("--duration must be positive and finite");
+    }
     let half = !(a.full || a.nocolour);
     let cw = if a.mini || half { 1 } else { 2 };
     // Preserve the original mode-dependent behaviour for an explicit --steps 0.
@@ -226,9 +236,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let _screen = Screen::new();
+    let screen = Screen::new();
 
-    let mut rng = Rng::new();
+    let mut rng = if a.benchmark { Rng(827) } else { Rng::new() };
     let mut buf: Vec<u8> = Vec::new();
     let ask_background = a.background.is_none() && mode != Mode::Ascii;
     if ask_background {
@@ -247,6 +257,11 @@ fn main() {
             }
         }
     }
+    let mut stats = benchmark::Stats::new(if a.benchmark {
+        (a.fps * a.duration).ceil() as usize
+    } else {
+        0
+    });
     let clock = Instant::now();
     let now = || clock.elapsed().as_secs_f64();
     let tick = 1.0 / a.fps;
@@ -255,6 +270,7 @@ fn main() {
     let mut sim: f64 = physics;
     let mut initial_input = !buf.is_empty();
     let mut idle = false;
+    let mut sample_at = 0.;
     let (mut note, mut note_until) = (String::new(), 0.0);
     let mut drip_at = 0.0;
     let mut renderer = render::Renderer::new(a.no_sync);
@@ -274,11 +290,14 @@ fn main() {
             pond.set_pool(a.pool, vignette);
         }
         let t = now();
-        if term::interrupted() {
+        if term::interrupted() || (a.benchmark && t >= a.duration) {
             break;
         }
         // Polling once a second also covers terminals which omit SIGWINCH.
-        let wake = if idle { t + 1.0 } else { next.min(sim) };
+        let mut wake = if idle { t + 1.0 } else { next.min(sim) };
+        if a.benchmark {
+            wake = wake.min(a.duration);
+        }
         let readable = term::wait_readable(fd, wake - t);
         if term::resized() {
             continue;
@@ -371,12 +390,23 @@ fn main() {
             }
         }
         let t = now();
+        if a.benchmark && t >= a.duration {
+            break;
+        }
         // After suspension, bound catch-up work so input is serviced again.
         sim = sim.max(t - 0.25);
+        if a.benchmark && sample_at == 0. {
+            pond.drop((pond.w / 2) as i64, (pond.h / 2) as i64, radius);
+            sample_at = 0.5;
+        }
         // Bound the batch even for very large --steps values.
         let mut batch = 0;
         while sim <= t && batch < 1024 {
             batch += 1;
+            if a.benchmark && sim >= sample_at {
+                pond.drop(rng.below(pond.w), rng.below(pond.h), radius);
+                sample_at += 0.5;
+            }
             // rain
             if RAINS[rain].0 == "drip" {
                 if pond.dripping_paused() {
@@ -396,11 +426,15 @@ fn main() {
         if sim <= t {
             sim = t + physics;
         }
+        if a.benchmark {
+            stats.simulation += now() - t;
+        }
         if t < next {
             continue;
         }
         let skipped = ((t - next) / tick).floor();
         next += (skipped + 1.) * tick;
+        let render_start = now();
         let status = if a.no_status {
             None
         } else if t < note_until {
@@ -411,9 +445,28 @@ fn main() {
             Some("")
         };
         let frame = renderer.render(&pond, &cells, status, cols, half, cw);
-        if !frame.is_empty() && !write_all(libc::STDOUT_FILENO, frame.as_bytes()) {
-            break;
+        let write_start = now();
+        if a.benchmark {
+            stats.generated += 1;
+            stats.missed = stats.missed.saturating_add(skipped as usize);
+            stats.rendering += write_start - render_start;
         }
-        idle = rain == 0 && pond.settled() && t >= note_until;
+        if !frame.is_empty() {
+            if !write_all(libc::STDOUT_FILENO, frame.as_bytes()) {
+                break;
+            }
+            if a.benchmark {
+                let done = now();
+                stats.writing += done - write_start;
+                stats.written(done, frame.len());
+            }
+        }
+        idle = !a.benchmark && rain == 0 && pond.settled() && t >= note_until;
+    }
+    let elapsed = now();
+    drop(screen);
+    drop(_cbreak);
+    if a.benchmark {
+        stats.report(elapsed);
     }
 }
