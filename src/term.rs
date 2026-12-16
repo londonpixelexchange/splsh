@@ -3,6 +3,14 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static RESIZED: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_resize(_: libc::c_int) {
+    RESIZED.store(true, Ordering::Relaxed);
+}
+pub fn resized() -> bool {
+    RESIZED.swap(false, Ordering::Relaxed)
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -17,6 +25,13 @@ pub fn interrupted() -> bool {
 /// Catch Ctrl-C, hang-ups and requests to stop, so the terminal can be put
 /// back as it was before we go.
 pub fn catch_signals() {
+    // SAFETY: the resize handler only stores to a lock-free atomic.
+    unsafe {
+        libc::signal(
+            libc::SIGWINCH,
+            on_resize as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic, which is signal-safe.

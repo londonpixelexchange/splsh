@@ -50,7 +50,8 @@ pub struct Pond {
     edges: Edges,
     cur: Vec<f64>,
     old: Vec<f64>,
-    new: Vec<f64>,
+    settled: bool,
+    zero_row: Vec<f64>,
     k: Vec<f64>,
     pool: Option<Vec<f64>>,
     fade: Option<Vec<usize>>,
@@ -98,7 +99,8 @@ impl Pond {
             edges,
             cur: vec![0.0; n],
             old: vec![0.0; n],
-            new: vec![0.0; n],
+            settled: true,
+            zero_row: vec![0.0; w],
             k: Vec::new(),
             pool: None,
             fade: None,
@@ -128,10 +130,12 @@ impl Pond {
         };
     }
 
-    /// Cells of a round, smooth bump centred on (x, y): (column, row, height).
-    fn bump(&self, x: i64, y: i64, radius: f64, strength: f64) -> Vec<(usize, usize, f64)> {
+    pub fn drop(&mut self, x: i64, y: i64, radius: f64) {
+        self.drop_with(x, y, radius, 20.0);
+    }
+
+    pub fn drop_with(&mut self, x: i64, y: i64, radius: f64, strength: f64) {
         let (w, h, r) = (self.w as i64, self.h as i64, radius as i64);
-        let mut out = Vec::new();
         for dy in -r..=r {
             for dx in -r..=r {
                 let d = ((dx * dx + dy * dy) as f64).sqrt();
@@ -145,56 +149,77 @@ impl Pond {
                 }
                 if (0..w).contains(&xx) && (0..h).contains(&yy) {
                     let v = strength * 0.5 * (1.0 + (std::f64::consts::PI * d / radius).cos());
-                    out.push((xx as usize, yy as usize, v));
+                    self.cur[yy as usize * self.w + xx as usize] = v;
+                    self.settled = false;
                 }
             }
         }
-        out
     }
 
-    pub fn drop(&mut self, x: i64, y: i64, radius: f64) {
-        self.drop_with(x, y, radius, 20.0);
-    }
-
-    pub fn drop_with(&mut self, x: i64, y: i64, radius: f64, strength: f64) {
-        for (xx, yy, v) in self.bump(x, y, radius, strength) {
-            self.cur[yy * self.w + xx] = v;
-        }
+    pub fn settled(&self) -> bool {
+        self.settled
     }
 
     pub fn step(&mut self) {
+        if self.settled {
+            return;
+        }
         let (w, h) = (self.w, self.h);
         let wrap = self.edges == Edges::Wrap;
-        let (cur, old) = (&self.cur, &self.old);
+        let cur = &self.cur;
+        // Each update reads only its own old height, so overwrite it in place.
         for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                // the water outside the window is 0, unless it wraps round
-                let (l, r, u, d) = if wrap {
-                    (
-                        cur[y * w + (x + w - 1) % w],
-                        cur[y * w + (x + 1) % w],
-                        cur[((y + h - 1) % h) * w + x],
-                        cur[((y + 1) % h) * w + x],
-                    )
-                } else {
-                    (
-                        if x > 0 { cur[i - 1] } else { 0.0 },
-                        if x + 1 < w { cur[i + 1] } else { 0.0 },
-                        if y > 0 { cur[i - w] } else { 0.0 },
-                        if y + 1 < h { cur[i + w] } else { 0.0 },
-                    )
-                };
-                let v = ((l + r + u + d) * 0.5 - old[i]) * self.k[i];
-                self.new[i] = if v.abs() < 1e-4 { 0.0 } else { v }; // let the water go truly flat
+            let start = y * w;
+            let row = &cur[start..start + w];
+            let above = if y > 0 {
+                &cur[start - w..start]
+            } else if wrap {
+                &cur[cur.len() - w..]
+            } else {
+                &self.zero_row[..w]
+            };
+            let below = if y + 1 < h {
+                &cur[start + w..start + 2 * w]
+            } else if wrap {
+                &cur[..w]
+            } else {
+                &self.zero_row[..w]
+            };
+            let old = &mut self.old[start..start + w];
+            let k = &self.k[start..start + w];
+            let update = |x: usize, left: f64, right: f64, prev: f64| {
+                let sum = left + right + above[x] + below[x];
+                let v = (sum * 0.5 - prev) * k[x];
+                if v.abs() < 1e-4 { 0.0 } else { v }
+            };
+            let left = if wrap { row[w - 1] } else { 0. };
+            let right = if wrap { row[0] } else { 0. };
+            old[0] = update(0, left, row.get(1).copied().unwrap_or(right), old[0]);
+            for x in 1..w - 1 {
+                old[x] = update(x, row[x - 1], row[x + 1], old[x]);
+            }
+            if w > 1 {
+                old[w - 1] = update(w - 1, row[w - 2], right, old[w - 1]);
             }
         }
-        // old <- cur, cur <- new, and reuse the old buffer next time
         std::mem::swap(&mut self.old, &mut self.cur);
-        std::mem::swap(&mut self.cur, &mut self.new);
+        // A flat surface can still move if the preceding heights were nonzero.
+        self.settled = self.cur.iter().chain(&self.old).all(|&v| v == 0.0);
     }
 
+    pub fn quiet(&self) -> bool {
+        self.settled || !self.cur.iter().any(|v| v.abs() >= 0.05)
+    }
+
+    pub fn dripping_paused(&self) -> bool {
+        !self.settled && self.cur.iter().any(|v| v.abs() > 0.5)
+    }
+
+    #[cfg(test)]
     pub fn peak(&self) -> f64 {
+        if self.settled {
+            return 0.0;
+        }
         self.cur.iter().fold(0.0, |m, v| m.max(v.abs()))
     }
 
@@ -208,26 +233,16 @@ impl Pond {
         });
     }
 
-    /// Each row of the water as colour-table steps (faded ones past the first LEVELS).
-    pub fn levels(&self) -> Vec<Vec<usize>> {
+    /// Colour-table steps in row order, reusing the frame buffer.
+    pub fn levels(&self, out: &mut Vec<usize>) {
         let scale = (LEVELS - 1) as f64 / 40.0;
         let top = (LEVELS - 1) as i64;
-        let w = self.w;
-        (0..self.h)
-            .map(|y| {
-                (0..w)
-                    .map(|x| {
-                        let i = y * w + x;
-                        let v = match &self.pool {
-                            Some(p) => self.cur[i] + p[i],
-                            None => self.cur[i],
-                        };
-                        let step = (((v + 20.0) * scale + 0.5) as i64).clamp(0, top) as usize;
-                        step + self.fade.as_ref().map_or(0, |f| f[i])
-                    })
-                    .collect()
-            })
-            .collect()
+        out.clear();
+        out.extend(self.cur.iter().enumerate().map(|(i, &height)| {
+            let v = self.pool.as_ref().map_or(height, |p| height + p[i]);
+            let step = (((v + 20.0) * scale + 0.5) as i64).clamp(0, top) as usize;
+            step + self.fade.as_ref().map_or(0, |f| f[i])
+        }));
     }
 }
 
@@ -268,13 +283,24 @@ mod tests {
     }
 
     #[test]
+    fn flat_surface_can_still_have_momentum() {
+        let mut p = Pond::new(1, 1, 0.98, Edges::Reflect);
+        p.drop(0, 0, 1.0);
+        p.step();
+        assert!(p.quiet());
+        assert!(!p.settled());
+        p.step();
+        assert!(p.dripping_paused());
+    }
+
+    #[test]
     fn tiny_ponds() {
         for edges in Edges::ALL {
             let mut p = Pond::new(1, 1, 0.98, edges);
             p.set_pool(1.0, 3.0);
             p.drop(0, 0, 4.5);
             p.step();
-            p.levels();
+            p.levels(&mut Vec::new());
         }
     }
 }

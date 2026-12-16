@@ -49,7 +49,9 @@ fn water_matches_pypond() {
                     .collect()
             })
             .collect();
-        assert_eq!(p.levels(), want, "{header}");
+        let mut levels = Vec::new();
+        p.levels(&mut levels);
+        assert_eq!(levels.chunks(p.w).collect::<Vec<_>>(), want, "{header}");
         assert!(
             (p.peak() - peak).abs() < 1e-9,
             "{header}: peak {}",

@@ -66,13 +66,8 @@ struct Args {
     /// with --full: one column per cell
     #[arg(long)]
     mini: bool,
-    /// wave steps per frame (default 2, or 1 with --full)
-    #[arg(
-        long,
-        default_value_t = 0,
-        hide_default_value = true,
-        allow_negative_numbers = true
-    )]
+    /// wave steps per 1/30 second, independent of --fps
+    #[arg(long, default_value_t = 4, allow_negative_numbers = true)]
     steps: i64,
     /// 256 colours
     #[arg(long = "256")]
@@ -82,6 +77,9 @@ struct Args {
     nocolour: bool,
     #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
     fps: f64,
+    /// omit synchronised output markers on terminals where they slow down drawing
+    #[arg(long)]
+    no_sync: bool,
     #[arg(long, default_value_t = 0.98, allow_negative_numbers = true)]
     damping: f64,
     /// a pool of light up to the left and darker corners (strength 0 to 2, 1 if left out)
@@ -124,7 +122,7 @@ impl Rng {
 }
 
 /// Write all of bytes to a file descriptor.
-fn write_all(fd: libc::c_int, mut bytes: &[u8]) {
+fn write_all(fd: libc::c_int, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         // SAFETY: writes from a valid slice.
         let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
@@ -134,9 +132,10 @@ fn write_all(fd: libc::c_int, mut bytes: &[u8]) {
         {
             continue;
         } else {
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// Switches to the alternate screen with the cursor hidden and mouse
@@ -195,6 +194,7 @@ fn main() {
     };
     let half = !(a.full || a.nocolour);
     let cw = if a.mini || half { 1 } else { 2 };
+    // Preserve the original mode-dependent behaviour for an explicit --steps 0.
     let steps = (if a.steps != 0 {
         a.steps
     } else if half {
@@ -228,150 +228,192 @@ fn main() {
     };
     let _screen = Screen::new();
 
-    let clock = Instant::now();
-    let now = || clock.elapsed().as_secs_f64();
     let mut rng = Rng::new();
     let mut buf: Vec<u8> = Vec::new();
-    if a.background.is_none() && mode != Mode::Ascii {
-        // ask the terminal for its background colour, and wait a moment for
-        // the answer (one that comes later is still picked up below)
+    let ask_background = a.background.is_none() && mode != Mode::Ascii;
+    if ask_background {
         write_all(libc::STDOUT_FILENO, b"\x1b]11;?\x1b\\");
-        let until = now() + 0.3;
-        while now() < until && !input::has_background_answer(&buf) {
-            if term::wait_readable(fd, until - now()) {
-                match term::read_some(fd) {
-                    Some(bytes) => buf.extend(bytes),
-                    None => return,
-                }
+    }
+    let start = Instant::now();
+    while ask_background && !input::has_background_answer(&buf) {
+        let left = 0.3 - start.elapsed().as_secs_f64();
+        if left <= 0.0 || term::interrupted() {
+            break;
+        }
+        if term::wait_readable(fd, left) {
+            match term::read_some(fd) {
+                Some(bytes) => buf.extend(bytes),
+                None => return,
             }
         }
     }
-
+    let clock = Instant::now();
+    let now = || clock.elapsed().as_secs_f64();
     let tick = 1.0 / a.fps;
-    let mut next = now();
+    let physics = 1.0 / (30.0 * steps as f64);
+    let mut next: f64 = 0.;
+    let mut sim: f64 = physics;
+    let mut initial_input = !buf.is_empty();
+    let mut idle = false;
     let (mut note, mut note_until) = (String::new(), 0.0);
     let mut drip_at = 0.0;
+    let mut renderer = render::Renderer::new(a.no_sync);
     let mut size = (0, 0);
     let mut pond = Pond::new(1, 1, a.damping, edges);
     let status_rows = if a.no_status { 0 } else { 1 };
-    loop {
+    'run: loop {
         let (cols, rows) = term::size();
         if (cols, rows) != size {
+            idle = false;
+            next = now();
+            sim = next + physics;
+            renderer.resize();
             size = (cols, rows);
             let h = (rows.saturating_sub(status_rows) * if half { 2 } else { 1 }).max(1);
             pond = Pond::new((cols / cw).max(1), h, a.damping, edges);
             pond.set_pool(a.pool, vignette);
-            write_all(libc::STDOUT_FILENO, b"\x1b[2J");
         }
-        // wait for the next frame, reading the mouse and keys meanwhile
-        loop {
-            if term::interrupted() {
-                return;
+        let t = now();
+        if term::interrupted() {
+            break;
+        }
+        // Polling once a second also covers terminals which omit SIGWINCH.
+        let wake = if idle { t + 1.0 } else { next.min(sim) };
+        let readable = term::wait_readable(fd, wake - t);
+        if term::resized() {
+            continue;
+        }
+        if idle {
+            if !readable {
+                continue;
             }
-            let left = next - now();
-            let readable = term::wait_readable(fd, left);
-            if readable || !buf.is_empty() {
-                if readable {
-                    match term::read_some(fd) {
-                        Some(bytes) => buf.extend(bytes),
-                        None => return, // the terminal has gone away
-                    }
-                }
-                let (colour, rest, held) = input::osc_replies(&buf);
-                if let Some(c) = colour
-                    && a.background.is_none()
-                    && c != background
-                {
-                    background = c;
-                    cells = build_cells(mode, cw, palette, hue, bright, background, FADES);
-                }
-                let (found, rest, typed) = input::clicks(&rest);
-                buf = [rest, held].concat();
-                for (x, y) in found {
-                    let cx = (x - 1).div_euclid(cw as i64);
-                    let cy = if half { (y - 1) * 2 + 1 } else { y - 1 };
-                    if (0..pond.h as i64).contains(&cy) && (0..pond.w as i64).contains(&cx) {
-                        pond.drop(cx, cy, radius);
-                    }
-                }
-                for ch in typed {
-                    match ch {
-                        b'q' => return,
-                        b'+' | b'=' => hue = (hue + 15.0).rem_euclid(360.0),
-                        b'-' | b'_' => hue = (hue - 15.0).rem_euclid(360.0),
-                        b'[' => bright = (bright - 10).clamp(20, 200),
-                        b']' => bright = (bright + 10).clamp(20, 200),
-                        b')' => {
-                            vignette = VIGNETTE_STOPS
-                                .into_iter()
-                                .find(|&v| v > vignette + 1e-9)
-                                .unwrap_or(10.0);
-                            pond.set_pool(a.pool, vignette);
-                        }
-                        b'(' => {
-                            vignette = VIGNETTE_STOPS
-                                .into_iter()
-                                .rev()
-                                .find(|&v| v < vignette - 1e-9)
-                                .unwrap_or(0.0);
-                            pond.set_pool(a.pool, vignette);
-                        }
-                        b'p' => {
-                            palette = (palette + 1) % PALETTES.len();
-                            hue = 0.0;
-                        }
-                        b'r' => rain = (rain + 1) % RAINS.len(),
-                        b'e' => {
-                            edges = edges.next();
-                            pond.set_edges(edges);
-                        }
-                        _ => continue,
-                    }
-                    cells = build_cells(mode, cw, palette, hue, bright, background, FADES);
-                    note = format!(
-                        " palette {}  hue {}  brightness {}%  rain {}  edges {}  vignette {}",
-                        PALETTES[palette].0,
-                        hue as i64,
-                        bright,
-                        RAINS[rain].0,
-                        edges.name(),
-                        short(vignette)
-                    );
-                    note_until = now() + 2.5;
+            idle = false;
+            next = now();
+            sim = next + physics;
+        }
+        if readable || initial_input {
+            initial_input = false;
+            if readable {
+                match term::read_some(fd) {
+                    Some(bytes) => buf.extend(bytes),
+                    None => break, // the terminal has gone away
                 }
             }
-            if left <= 0.0 {
-                break;
+            let (colour, rest, held) = input::osc_replies(&buf);
+            if let Some(c) = colour
+                && a.background.is_none()
+                && c != background
+            {
+                background = c;
+                renderer.invalidate();
+                cells = build_cells(mode, cw, palette, hue, bright, background, FADES);
+            }
+            let (found, rest, typed) = input::clicks(&rest);
+            buf = [rest, held].concat();
+            for (x, y) in found {
+                let cx = (x - 1).div_euclid(cw as i64);
+                let cy = if half { (y - 1) * 2 + 1 } else { y - 1 };
+                if (0..pond.h as i64).contains(&cy) && (0..pond.w as i64).contains(&cx) {
+                    pond.drop(cx, cy, radius);
+                }
+            }
+            let colours = (palette, hue, bright);
+            let previous_vignette = vignette;
+            for ch in typed {
+                match ch {
+                    b'q' => break 'run,
+                    b'+' | b'=' => hue = (hue + 15.0).rem_euclid(360.0),
+                    b'-' | b'_' => hue = (hue - 15.0).rem_euclid(360.0),
+                    b'[' => bright = (bright - 10).clamp(20, 200),
+                    b']' => bright = (bright + 10).clamp(20, 200),
+                    b')' => {
+                        vignette = VIGNETTE_STOPS
+                            .into_iter()
+                            .find(|&v| v > vignette + 1e-9)
+                            .unwrap_or(10.0);
+                    }
+                    b'(' => {
+                        vignette = VIGNETTE_STOPS
+                            .into_iter()
+                            .rev()
+                            .find(|&v| v < vignette - 1e-9)
+                            .unwrap_or(0.0);
+                    }
+                    b'p' => {
+                        palette = (palette + 1) % PALETTES.len();
+                        hue = 0.0;
+                    }
+                    b'r' => rain = (rain + 1) % RAINS.len(),
+                    b'e' => {
+                        edges = edges.next();
+                        pond.set_edges(edges);
+                    }
+                    _ => continue,
+                }
+                note = format!(
+                    " palette {}  hue {}  brightness {}%  rain {}  edges {}  vignette {}",
+                    PALETTES[palette].0,
+                    hue as i64,
+                    bright,
+                    RAINS[rain].0,
+                    edges.name(),
+                    short(vignette)
+                );
+                note_until = now() + 2.5;
+            }
+            if colours != (palette, hue, bright) {
+                cells = build_cells(mode, cw, palette, hue, bright, background, FADES);
+                renderer.invalidate();
+            }
+            if previous_vignette != vignette {
+                pond.set_pool(a.pool, vignette);
+                renderer.invalidate();
             }
         }
         let t = now();
-        next = (next + tick).max(t - tick);
-        // rain
-        if RAINS[rain].0 == "drip" {
-            if pond.peak() > 0.5 {
-                drip_at = t + rng.uniform(0.4, 2.0); // wait for calm, then a short pause
-            } else if t >= drip_at {
+        // After suspension, bound catch-up work so input is serviced again.
+        sim = sim.max(t - 0.25);
+        // Bound the batch even for very large --steps values.
+        let mut batch = 0;
+        while sim <= t && batch < 1024 {
+            batch += 1;
+            // rain
+            if RAINS[rain].0 == "drip" {
+                if pond.dripping_paused() {
+                    drip_at = sim + rng.uniform(0.4, 2.0); // wait for calm, then a short pause
+                } else if sim >= drip_at {
+                    let (x, y) = (rng.below(pond.w), rng.below(pond.h));
+                    pond.drop(x, y, radius);
+                    drip_at = sim + 1.0;
+                }
+            } else if RAINS[rain].1 > 0.0 && rng.random() < RAINS[rain].1 * physics {
                 let (x, y) = (rng.below(pond.w), rng.below(pond.h));
                 pond.drop(x, y, radius);
-                drip_at = t + 1.0;
             }
-        } else if RAINS[rain].1 > 0.0 && rng.random() < RAINS[rain].1 * tick {
-            let (x, y) = (rng.below(pond.w), rng.below(pond.h));
-            pond.drop(x, y, radius);
-        }
-        for _ in 0..steps {
             pond.step();
+            sim += physics;
         }
+        if sim <= t {
+            sim = t + physics;
+        }
+        if t < next {
+            continue;
+        }
+        let skipped = ((t - next) / tick).floor();
+        next += (skipped + 1.) * tick;
         let status = if a.no_status {
             None
         } else if t < note_until {
             Some(note.as_str())
-        } else if pond.peak() < 0.05 {
+        } else if pond.quiet() {
             Some(HINT)
         } else {
             Some("")
         };
-        let frame = render::render(pond.levels(), &cells, status, cols, half);
-        write_all(libc::STDOUT_FILENO, frame.as_bytes());
+        let frame = renderer.render(&pond, &cells, status, cols, half, cw);
+        if !frame.is_empty() && !write_all(libc::STDOUT_FILENO, frame.as_bytes()) {
+            break;
+        }
+        idle = rain == 0 && pond.settled() && t >= note_until;
     }
 }
