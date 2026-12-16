@@ -2,6 +2,8 @@
 
 **S**urface **P**hysics **L**ab in your **SH**ell.
 
+![splsh](splsh.png)
+
 Click the water: a ripple tank in the terminal. Clicking the mouse in the terminal drops a raindrop where you clicked. Automatic raindrops optional.
 
 This was built as a way to demonstrate the 24-bit Truecolor capability of [Moth](https://getmoth.dev).  It was written in Python for no good reason (it was called "PyPond") and then ported to Rust, because that seemed fairly sensible.
